@@ -164,6 +164,68 @@ async fn test_scheduler_retries_full_when_upstream_is_locked() {
     .await;
 }
 
+/// An ERROR raised inside a sequential (inline) scheduled FULL refresh must
+/// fail only that refresh. The ERROR was re-raised as a Rust panic through the
+/// scheduler's PostgreSQL exception boundary, which aborted the scheduler
+/// process and made the postmaster reinitialise every backend.
+#[tokio::test]
+async fn test_scheduler_inline_full_refresh_lock_timeout_does_not_crash_server() {
+    let db = E2eDb::new_on_postgres_db().await.with_extension().await;
+    configure_fast_scheduler(&db).await;
+    db.alter_system_set_and_wait("pg_trickle.parallel_refresh_mode", "off", "off")
+        .await;
+    db.alter_system_set_and_wait("pg_trickle.scheduled_lock_timeout_ms", "500", "500")
+        .await;
+    db.execute("CREATE TABLE inline_lt_src (id INT PRIMARY KEY, amount INT NOT NULL)")
+        .await;
+    db.execute("INSERT INTO inline_lt_src VALUES (1, 10)").await;
+    db.create_st(
+        "inline_lt_st",
+        "SELECT id, amount FROM inline_lt_src",
+        "1s",
+        "FULL",
+    )
+    .await;
+    // A reader holding ACCESS SHARE on the storage table blocks the TRUNCATE
+    // that every FULL refresh starts with, until lock_timeout expires.
+    let mut reader = db.pool.begin().await.unwrap();
+    sqlx::query("SELECT count(*) FROM inline_lt_st")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    db.execute("INSERT INTO inline_lt_src VALUES (2, 20)").await;
+
+    let failed = "SELECT EXISTS (SELECT 1 FROM pgtrickle.pgt_refresh_history h \
+                  JOIN pgtrickle.pgt_stream_tables s USING (pgt_id) \
+                  WHERE s.pgt_name = 'inline_lt_st' AND h.status = 'FAILED')";
+    assert!(
+        db.wait_for_condition(
+            "scheduled FULL refresh fails on lock timeout",
+            failed,
+            Duration::from_secs(60),
+            Duration::from_millis(100)
+        )
+        .await
+    );
+    // A crash of the scheduler makes the postmaster terminate every backend,
+    // so the reader's connection must still answer.
+    sqlx::query("SELECT 1")
+        .execute(&mut *reader)
+        .await
+        .expect("the reader connection must survive the failed scheduled refresh");
+    reader.rollback().await.unwrap();
+    let converged = "SELECT count(*) = 2 FROM inline_lt_st";
+    assert!(
+        db.wait_for_condition(
+            "scheduled FULL refresh succeeds once the lock is released",
+            converged,
+            Duration::from_secs(60),
+            Duration::from_millis(100)
+        )
+        .await
+    );
+}
+
 async fn assert_clock_dependent_refresh(mode: &str, schedule_kind: &str) {
     let db = E2eDb::new_on_postgres_db().await.with_extension().await;
     configure_fast_scheduler(&db).await;

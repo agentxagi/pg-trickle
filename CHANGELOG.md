@@ -225,6 +225,15 @@ Run `ALTER EXTENSION pg_trickle UPDATE` after installing the 0.87.12 files.
 
 ### Fixes
 
+- Stop an ERROR raised during a sequential scheduled refresh
+  (`pg_trickle.parallel_refresh_mode = 'off'`), such as a `lock_timeout` while
+  a FULL refresh waits for a long-running reader, from aborting the scheduler
+  process. The error was re-raised as a Rust panic through the scheduler's
+  PostgreSQL exception boundary, whose `extern "C"` frame cannot unwind
+  ("thread caused non-unwinding panic. aborting."), so the postmaster
+  restarted every backend and ran crash recovery. The refresh now fails and is
+  retried like any other failed scheduled refresh.
+
 - Prevent silent downstream data loss in parallel fused-worker chains by
   consuming the complete persistent ST change-buffer window, including backlog
   from earlier upstream refreshes, and using that same history for bounded
