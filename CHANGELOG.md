@@ -223,6 +223,7 @@ Run `ALTER EXTENSION pg_trickle UPDATE` after installing the 0.87.12 files.
 ## [Unreleased]
 
 - Add versioned V3 row identities whose `bpchar` canonicalization matches PostgreSQL equality; V2 bytes remain unchanged. V2-backed stream tables require protected FULL reinitialization after upgrade.
+- The launcher no longer probes every database without pg_trickle in the same pass. New GUC `pg_trickle.launcher_probe_batch` (default 4, `SIGHUP`, 0 = no cap) limits how many databases never seen with a scheduler get a probe worker per pass, oldest attempt first; the launcher polls every 10 s while probes are pending. Respawns of databases that already ran a scheduler are not capped, and a probe that finds no free worker slot is retried on the next pass at DEBUG1 instead of logging a WARNING.
 
 Future changes will be listed here.
 

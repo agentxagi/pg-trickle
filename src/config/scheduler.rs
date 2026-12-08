@@ -157,6 +157,23 @@ pub static PGS_SCHEDULER_JOB_RETENTION_SECONDS: GucSetting<i32> = GucSetting::<i
 /// bounded per coordinator by `max_concurrent_refreshes`.
 pub static PGS_PER_DATABASE_WORKER_QUOTA: GucSetting<i32> = GucSetting::<i32>::new(0);
 
+/// Maximum number of databases the launcher probes per pass (#364).
+///
+/// The launcher cannot read another database's `pg_extension`, so it finds
+/// out whether pg_trickle is installed by starting a scheduler worker there;
+/// the worker exits at once when the extension is missing. Databases that
+/// never had a scheduler all share the same 300 s back-off, so without a cap
+/// every one of them is probed in the same pass and a cluster with many
+/// databases without the extension takes that many `max_worker_processes`
+/// slots at once.
+///
+/// Probes that do not fit wait for the next pass, oldest attempt first, and
+/// the launcher uses its 10 s catch-up interval while probes are pending.
+/// Respawns of databases that already ran a scheduler are never capped.
+///
+/// Caps the extension probes the launcher starts per pass; 0 disables the cap.
+pub static PGS_LAUNCHER_PROBE_BATCH: GucSetting<i32> = GucSetting::<i32>::new(4);
+
 /// Parallel refresh mode — controls whether the scheduler dispatches
 /// refresh work to dynamic background workers.
 ///
@@ -1309,6 +1326,21 @@ pub fn register_scheduler_gucs() {
         GucContext::Suset,
         GucFlags::default(),
     );
+
+    GucRegistry::define_int_guc(
+        c"pg_trickle.launcher_probe_batch",
+        c"Maximum number of databases the launcher probes for the extension per pass.",
+        c"The launcher starts a short-lived scheduler in a database to find out whether \
+          pg_trickle is installed there. Databases never seen with a scheduler are \
+          probed at most this many per pass, oldest attempt first; the rest wait for \
+          the next pass. Respawns of databases that already ran a scheduler are not \
+          capped. 0 disables the cap. Default 4.",
+        &PGS_LAUNCHER_PROBE_BATCH,
+        0,    // min: 0 (no cap)
+        1024, // max
+        GucContext::Sighup,
+        GucFlags::default(),
+    );
 }
 
 // ── Accessor functions ────────────────────────────────────────────────────
@@ -1413,6 +1445,11 @@ pub fn pg_trickle_adaptive_workers_max() -> i32 {
 /// C3-1: Returns the per-database worker quota (0 = disabled).
 pub fn pg_trickle_per_database_worker_quota() -> i32 {
     PGS_PER_DATABASE_WORKER_QUOTA.get()
+}
+
+/// Returns the launcher probe batch (#364); 0 means no cap.
+pub fn pg_trickle_launcher_probe_batch() -> i32 {
+    PGS_LAUNCHER_PROBE_BATCH.get()
 }
 
 /// Returns the current parallel refresh mode.
