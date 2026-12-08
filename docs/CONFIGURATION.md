@@ -162,6 +162,7 @@ fixed scenarios. It does not accept SQL, relation names, or catalog values.
     - [pg\_trickle.max\_dynamic\_refresh\_workers](#pg_tricklemax_dynamic_refresh_workers)
     - [pg\_trickle.max\_concurrent\_refreshes](#pg_tricklemax_concurrent_refreshes)
     - [pg\_trickle.per\_database\_worker\_quota](#pg_trickleper_database_worker_quota)
+    - [pg\_trickle.launcher\_probe\_batch](#pg_tricklelauncher_probe_batch)
   - [Advanced / Internal](#advanced--internal)
     - [pg\_trickle.change\_buffer\_schema](#pg_tricklechange_buffer_schema)
     - [pg\_trickle.foreign\_table\_polling](#pg_trickleforeign_table_polling)
@@ -1852,6 +1853,41 @@ on a first-come-first-served basis, bounded per coordinator by
 > **Note:** Set this GUC per-database with `ALTER DATABASE` rather than
 > globally with `ALTER SYSTEM`, so different databases can have different
 > quotas.
+
+---
+
+### pg_trickle.launcher_probe_batch
+
+Maximum number of databases the launcher probes for the extension in one pass.
+
+| Property | Value |
+|---|---|
+| Type | `int` |
+| Default | `4` |
+| Range | `0` – `1024` |
+| Context | `SIGHUP` |
+| Restart Required | No |
+
+The launcher connects to `postgres` and cannot see another database's
+`pg_extension`, so it checks whether pg_trickle is installed by starting a
+scheduler worker in that database; the worker exits at once when the
+extension is missing. Databases that never had a scheduler are re-checked
+every 5 minutes. Without a cap, every such database comes due in the same
+pass, and a cluster with many databases without the extension briefly uses
+one `max_worker_processes` slot per database.
+
+With the cap, at most this many probes start per pass, oldest attempt
+first. The rest wait for the next pass, and the launcher polls every 10
+seconds instead of 60 while probes are pending, so a database that just ran
+`CREATE EXTENSION` is still found within a few passes. Respawning the
+scheduler of a database that already ran one is never capped.
+
+Set to `0` to disable the cap.
+
+```sql
+ALTER SYSTEM SET pg_trickle.launcher_probe_batch = 8;
+SELECT pg_reload_conf();
+```
 
 ---
 

@@ -29,6 +29,7 @@ use super::dispatch::{
     ParallelDispatchState, compute_adaptive_poll_ms, parallel_dispatch_tick,
     reconcile_parallel_state, spawn_refresh_worker,
 };
+use super::launcher_probe;
 use super::tenancy::{LoadSnapshot, PressureState};
 use super::watermark::compute_coordinator_tick_watermark;
 use super::{
@@ -290,35 +291,50 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
                 // scheduler so we can use the short retry_ttl if it crashes.
                 had_scheduler.insert(db.clone());
                 last_attempt.remove(db);
-                continue;
             }
+        }
 
-            // Choose the right backoff: short for DBs that previously ran a
-            // scheduler (crash / DROP EXTENSION scenario), long for DBs that
-            // have never had pg_trickle installed.
-            let ttl = if had_scheduler.contains(db) {
-                retry_ttl
-            } else {
-                skip_ttl
-            };
+        // #364: plan this pass. Databases that previously ran a scheduler use
+        // the short retry_ttl and are always respawned; databases never seen
+        // with a scheduler use skip_ttl and are probed at most
+        // `pg_trickle.launcher_probe_batch` per pass, oldest attempt first,
+        // so they no longer all start a worker in the same millisecond.
+        let candidates: Vec<launcher_probe::LauncherCandidate<'_>> = databases
+            .iter()
+            .filter(|db| !active.contains(*db))
+            .map(|db| launcher_probe::LauncherCandidate {
+                db: db.as_str(),
+                had_scheduler: had_scheduler.contains(db),
+                since_last_attempt: last_attempt.get(db).map(|t| t.elapsed()),
+            })
+            .collect();
+        let probe_batch = config::pg_trickle_launcher_probe_batch().max(0) as usize;
+        let plan =
+            launcher_probe::plan_launcher_spawns(&candidates, skip_ttl, retry_ttl, probe_batch);
+        if plan.deferred > 0 {
+            pgrx::debug1!(
+                "pg_trickle launcher: probing {} database(s) this pass, {} deferred (launcher_probe_batch = {})",
+                plan.probes.len(),
+                plan.deferred,
+                probe_batch
+            );
+        }
+        let deferred_probes = plan.deferred;
 
-            // Should we (re)try this database?
-            let retry = last_attempt
-                .get(db)
-                .map(|t| t.elapsed() >= ttl)
-                .unwrap_or(true);
-            if !retry {
-                continue;
-            }
-
-            last_attempt.insert(db.clone(), std::time::Instant::now());
+        for (db, is_probe) in plan
+            .respawns
+            .iter()
+            .map(|db| (*db, false))
+            .chain(plan.probes.iter().map(|db| (*db, true)))
+        {
+            last_attempt.insert(db.to_string(), std::time::Instant::now());
 
             match BackgroundWorkerBuilder::new("pg_trickle scheduler")
                 .set_function("pg_trickle_scheduler_main")
                 .set_library("pg_trickle")
                 .enable_spi_access()
                 // Pass the database name via bgw_extra (max 128 bytes).
-                .set_extra(db.as_str())
+                .set_extra(db)
                 // No restart_time — the launcher itself handles respawning.
                 .set_restart_time(None)
                 .load_dynamic()
@@ -326,6 +342,16 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
                 Ok(_) => {
                     info!(
                         "pg_trickle launcher: spawned scheduler for database '{}'",
+                        db
+                    );
+                }
+                Err(_) if is_probe => {
+                    // No free worker slot for a probe of a database that may
+                    // not have the extension at all: retry it on the next
+                    // pass instead of warning on every database.
+                    last_attempt.remove(db);
+                    pgrx::debug1!(
+                        "pg_trickle launcher: could not start probe for database '{}', retrying next pass",
                         db
                     );
                 }
@@ -347,9 +373,12 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
         // SCAL-002 (v0.70.0): Use a 60-second steady-state poll interval when
         // no extension install/drop has been signalled.  Reset to 10 seconds
         // when an epoch change is detected so new databases are picked up quickly.
-        let launcher_wait_secs = if epoch_changed { 10u64 } else { 60u64 };
-        let should_continue =
-            BackgroundWorker::wait_latch(Some(std::time::Duration::from_secs(launcher_wait_secs)));
+        // #364: keep the 10 s interval while probes are deferred so a
+        // database that just ran CREATE EXTENSION is still found quickly.
+        let should_continue = BackgroundWorker::wait_latch(Some(launcher_probe::launcher_wait(
+            epoch_changed,
+            deferred_probes,
+        )));
 
         unsafe {
             if pg_sys::ConfigReloadPending != 0 {

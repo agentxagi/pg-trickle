@@ -4,7 +4,7 @@
 
 # GUC Reference — pg_trickle
 
-**151 configuration parameters** extracted from `src/config/`.
+**152 configuration parameters** extracted from `src/config/`.
 
 See [docs/CONFIGURATION.md](CONFIGURATION.md) for full descriptions and usage examples.
 
@@ -79,6 +79,7 @@ See [docs/CONFIGURATION.md](CONFIGURATION.md) for full descriptions and usage ex
 | `pg_trickle.ivm_use_enr` | `bool` | `false` | Transition ENRs are not available across the PL/pgSQL-to-Rust SPI boundary, so pg_trickle currently uses the temp-table path regardless of this value. |
 | `pg_trickle.l1_cache_max_entries` | `int4` | `256` | Note: `pg_trickle.template_cache_max_entries` caps the L2 (MERGE template) cache; this GUC caps the L0/L1 (delta-template / placeholder-resolver) caches that live in `src/dvm/mod.rs`. |
 | `pg_trickle.lag_aware_scheduling` | `bool` | `false` | Off by default — use static quotas. |
+| `pg_trickle.launcher_probe_batch` | `int4` | `4` | Caps the extension probes the launcher starts per pass; 0 disables the cap. |
 | `pg_trickle.load_shed_threshold` | `float8` | `0.80` | v0.87: Pressure threshold for deferring non-urgent scheduled work. |
 | `pg_trickle.log_delta_sql` | `bool` | `false` | **Do not enable in production** — every refresh will emit potentially large SQL strings to the server log. |
 | `pg_trickle.log_format` | `text` | `"text"` | - `"text"` (default): Standard PostgreSQL log format. |

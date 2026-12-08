@@ -97,6 +97,7 @@ pub mod citus;
 pub mod controller;
 pub mod cost;
 pub mod dispatch;
+pub mod launcher_probe;
 pub mod scheduler_loop;
 pub mod tenancy;
 pub mod tier;
