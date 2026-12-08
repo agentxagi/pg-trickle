@@ -108,6 +108,24 @@ pub fn launcher_wait(epoch_changed: bool, deferred: usize) -> Duration {
     }
 }
 
+/// Whether the launcher logs the aggregated WARNING for the probes of this
+/// pass that found no free background worker slot.
+///
+/// A failed probe is retried on the next pass and logged per database at
+/// DEBUG1 only. Right after a launcher start no database is known to have a
+/// scheduler, so a database that does have the extension is probed like the
+/// others; without this WARNING a shortage of `max_worker_processes` would
+/// keep its scheduler down with nothing at the default log level. It fires on
+/// the first pass with failed probes and then at most once per `interval`
+/// (the launcher passes `skip_ttl`), never on a pass without failures.
+pub fn should_warn_failed_probes(
+    failed_probes: usize,
+    since_last_warning: Option<Duration>,
+    interval: Duration,
+) -> bool {
+    failed_probes > 0 && since_last_warning.is_none_or(|elapsed| elapsed >= interval)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +171,60 @@ mod tests {
         let plan = plan_launcher_spawns(&candidates, SKIP, RETRY, 2);
         assert_eq!(plan.probes, vec!["c", "a"]);
         assert_eq!(plan.deferred, 1);
+    }
+
+    /// Short slices are insertion-sorted, which keeps ties in order even
+    /// with an unstable sort; this one is long and mixed enough that only a
+    /// stable sort keeps the discovery order inside each tie group.
+    #[test]
+    fn ties_keep_discovery_order_on_a_long_mixed_list() {
+        let names: Vec<String> = (0..64).map(|i| format!("db{i:02}")).collect();
+        let candidates: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| probe(n, if i % 2 == 0 { None } else { Some(400) }))
+            .collect();
+        let plan = plan_launcher_spawns(&candidates, SKIP, RETRY, 0);
+        let never: Vec<&str> = names.iter().step_by(2).map(String::as_str).collect();
+        let older: Vec<&str> = names
+            .iter()
+            .skip(1)
+            .step_by(2)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(plan.probes[..32], never[..]);
+        assert_eq!(plan.probes[32..], older[..]);
+    }
+
+    #[test]
+    fn failed_probe_warning_is_rate_limited() {
+        let interval = SKIP;
+        // First pass with failures warns.
+        assert!(should_warn_failed_probes(1, None, interval));
+        // Not again before the interval.
+        assert!(!should_warn_failed_probes(
+            4,
+            Some(Duration::ZERO),
+            interval
+        ));
+        assert!(!should_warn_failed_probes(
+            4,
+            Some(interval - Duration::from_millis(1)),
+            interval
+        ));
+        // Again once the interval has passed.
+        assert!(should_warn_failed_probes(2, Some(interval), interval));
+        assert!(should_warn_failed_probes(
+            2,
+            Some(interval + Duration::from_secs(60)),
+            interval
+        ));
+    }
+
+    #[test]
+    fn no_failed_probe_warning_without_failures() {
+        assert!(!should_warn_failed_probes(0, None, SKIP));
+        assert!(!should_warn_failed_probes(0, Some(SKIP * 10), SKIP));
     }
 
     #[test]

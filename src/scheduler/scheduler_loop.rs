@@ -169,6 +169,9 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
     // last_attempt[db] = when we last tried to spawn a worker for that DB.
     // Used to avoid hammering databases where pg_trickle is not installed.
     let mut last_attempt: HashMap<String, std::time::Instant> = HashMap::new();
+    // #364: when the launcher last logged the aggregated WARNING for probes
+    // that found no free worker slot (rate-limited to once per skip_ttl).
+    let mut last_probe_warning: Option<std::time::Instant> = None;
     // DBs where we have seen a scheduler successfully start at least once this
     // session. Used to distinguish "never had pg_trickle" (long backoff) from
     // "had a running scheduler that crashed" (short backoff).
@@ -320,6 +323,7 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
             );
         }
         let deferred_probes = plan.deferred;
+        let mut failed_probes = 0usize;
 
         for (db, is_probe) in plan
             .respawns
@@ -348,8 +352,10 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
                 Err(_) if is_probe => {
                     // No free worker slot for a probe of a database that may
                     // not have the extension at all: retry it on the next
-                    // pass instead of warning on every database.
+                    // pass. Logged per database at DEBUG1 and counted for the
+                    // aggregated WARNING below.
                     last_attempt.remove(db);
+                    failed_probes += 1;
                     pgrx::debug1!(
                         "pg_trickle launcher: could not start probe for database '{}', retrying next pass",
                         db
@@ -362,6 +368,21 @@ pub extern "C-unwind" fn pg_trickle_launcher_main(_arg: pg_sys::Datum) {
                     );
                 }
             }
+        }
+
+        // #364: a database that has the extension is probed like the others
+        // after a launcher start, so failed probes must stay visible at the
+        // default log level: one WARNING per skip_ttl at most.
+        if launcher_probe::should_warn_failed_probes(
+            failed_probes,
+            last_probe_warning.map(|t| t.elapsed()),
+            skip_ttl,
+        ) {
+            warning!(
+                "pg_trickle launcher: no free background worker slot for {} extension probe(s), retrying next pass (raise max_worker_processes if this persists)",
+                failed_probes
+            );
+            last_probe_warning = Some(std::time::Instant::now());
         }
 
         // STAB-3 (v0.30.0): Age-based purge of the L2 catalog template cache.
